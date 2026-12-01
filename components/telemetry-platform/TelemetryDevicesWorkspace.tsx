@@ -230,7 +230,10 @@ export function TelemetryDevicesWorkspace() {
   const selectedPrepaid = selected ? prepaid[selected.id] ?? null : null;
 
   const loadVersion = useRef(0);
+  const loadInFlight = useRef(false);
   const load = useCallback(async (showLoader = true) => {
+    if (loadInFlight.current) return;
+    loadInFlight.current = true;
     const version = ++loadVersion.current;
     if (showLoader) setLoading(true);
     try {
@@ -253,19 +256,24 @@ export function TelemetryDevicesWorkspace() {
         return { data: (data ?? []) as Prepaid[], error: pageError };
       });
 
-      const [deviceQuery, dashboardQuery, usageQuery, prepaidQuery, policies] = await Promise.all([
-        deviceRows,
+      // Supporting services must not gate new heartbeat/contact records.
+      const supportingRows = Promise.all([
         client.rpc('get_telemetry_dashboard', { p_period: 'today', p_branch: 'all' }),
         usageRows,
         prepaidRows,
-        loadDeviceHealthPolicies(),
-      ]);
-
+      ]).catch((error) => ({ failure: error }));
+      const [deviceQuery, policies] = await Promise.all([deviceRows, loadDeviceHealthPolicies()]);
       if (deviceQuery.error) throw deviceQuery.error;
-      if (dashboardQuery.error) throw dashboardQuery.error;
-      if (usageQuery.error) throw usageQuery.error;
-      if (prepaidQuery.error) throw prepaidQuery.error;
       const rows = withDeviceHealthPolicies(deviceQuery.data, policies);
+      if (version !== loadVersion.current) return;
+      setDevices(rows);
+      setSelectedId((current) => current && rows.some((row) => row.id === current) ? current : null);
+      setLastUpdated(new Date());
+      setError(null);
+      setLoading(false);
+      // Only serialize the contact query. A slow auxiliary service must not
+      // suppress the next scheduled heartbeat refresh.
+      loadInFlight.current = false;
       const machineIds = [...new Set(rows.map((row) => row.machine_id).filter((value): value is string => Boolean(value)))];
       if (machineIds.length) {
         const machineBatches: string[][] = [];
@@ -289,9 +297,12 @@ export function TelemetryDevicesWorkspace() {
       }
 
       if (version !== loadVersion.current) return;
-      setDevices(rows);
-      setSelectedId((current) => current && rows.some((row) => row.id === current) ? current : null);
-
+      const supporting = await supportingRows;
+      if (version !== loadVersion.current) return;
+      if ('failure' in supporting) throw new Error('Device connectivity refreshed; supporting data unavailable.');
+      const [dashboardQuery, usageQuery, prepaidQuery] = supporting;
+      const supportingError = dashboardQuery.error ?? usageQuery.error ?? prepaidQuery.error;
+      if (supportingError) throw new Error(`Device connectivity refreshed; supporting data unavailable: ${supportingError.message}`);
       const dashboard = (dashboardQuery.data ?? {}) as { device_states?: Array<{ device_id: string; telemetry_mode?: TelemetryMode }> };
       setModes(Object.fromEntries((dashboard.device_states ?? []).map((row) => [row.device_id, row.telemetry_mode ?? 'live'])));
       setUsage(Object.fromEntries((usageQuery.error ? [] : usageQuery.data).map((row) => [row.device_id, row])));
@@ -301,7 +312,9 @@ export function TelemetryDevicesWorkspace() {
       setError(null);
     } catch (loadError) {
       if (version === loadVersion.current) setError(loadError instanceof Error ? loadError.message : 'Could not refresh device information.');
-    } finally { if (version === loadVersion.current) setLoading(false); }
+    } finally {
+      if (version === loadVersion.current) { loadInFlight.current = false; setLoading(false); }
+    }
   }, []);
 
   useEffect(() => { void load(); }, [load]);
@@ -319,7 +332,9 @@ export function TelemetryDevicesWorkspace() {
     const refresh = () => { if (document.visibilityState === 'visible') void load(false); };
     const timer = globalThis.setInterval(refresh, 15_000);
     document.addEventListener('visibilitychange', refresh);
-    return () => { globalThis.clearInterval(timer); document.removeEventListener('visibilitychange', refresh); };
+    window.addEventListener('online', refresh);
+    window.addEventListener('focus', refresh);
+    return () => { globalThis.clearInterval(timer); document.removeEventListener('visibilitychange', refresh); window.removeEventListener('online', refresh); window.removeEventListener('focus', refresh); };
   }, [load]);
   useEffect(() => {
     setActiveTab('overview');
@@ -347,7 +362,13 @@ export function TelemetryDevicesWorkspace() {
     setMachineResults([]);
   }, [modes, prepaid, selected]);
 
-  const statusNow = lastUpdated?.getTime() ?? 0;
+  const [statusNow, setStatusNow] = useState(() => Date.now());
+  useEffect(() => {
+    const tick = () => setStatusNow(Date.now());
+    const timer = globalThis.setInterval(tick, 5_000);
+    window.addEventListener('focus', tick);
+    return () => { globalThis.clearInterval(timer); window.removeEventListener('focus', tick); };
+  }, []);
   const metrics = useMemo(() => {
     const active = devices.filter((device) => device.status === 'active');
     const online = active.filter((device) => deviceConnectionState(device, statusNow).key === 'online').length;

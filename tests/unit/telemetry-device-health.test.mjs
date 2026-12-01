@@ -41,3 +41,11 @@ test('connectivity has exact two-interval and five-interval boundaries', () => {
   assert.equal(deviceConnectionState({ ...device, heartbeat_interval_minutes: 0 }, NOW).key, 'unknown');
   assert.equal(deviceConnectionState({ ...device, last_seen_at: new Date(NOW + 60_000).toISOString() }, NOW).key, 'unknown');
 });
+
+test('one-minute heartbeat transitions offline and returns online on fresh server contact', () => {
+  const device = { status: 'active', heartbeat_interval_minutes: 1, last_heartbeat_at: new Date(NOW).toISOString() };
+  assert.equal(deviceConnectionState(device, NOW + 120_001).key, 'delayed');
+  assert.equal(deviceConnectionState(device, NOW + 300_001).key, 'offline');
+  const reconnectedAt = NOW + 360_000;
+  assert.equal(deviceConnectionState({ ...device, last_seen_at: new Date(reconnectedAt).toISOString() }, reconnectedAt).key, 'online');
+});
