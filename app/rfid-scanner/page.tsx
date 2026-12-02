@@ -245,7 +245,7 @@ export default function RfidScannerPage() {
 
           <article className={styles.toolPanel}>
             <h2>No installation required</h2>
-            <p>There is no localhost service, Wi-Fi connection, background application or serial-port permission. The UNO R4 behaves as a standard USB HID device.</p>
+            <p>There is no localhost service, background application or serial-port permission. The UNO R4 behaves as a standard USB HID device.</p>
             <div className={styles.memoryValue}>
               <span>Operator workflow</span>
               <strong>Plug in → page opens → scan</strong>
