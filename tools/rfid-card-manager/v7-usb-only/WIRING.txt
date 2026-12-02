@@ -1,0 +1,31 @@
+Dallmayr RFID USB Reader v7
+Arduino UNO R4 WiFi + MFRC522
+
+IMPORTANT
+UNO R4 GPIO/SPI logic is 5 V.
+MFRC522 is a 3.3 V device.
+Use a proper push-pull 5 V <-> 3.3 V level translator.
+
+POWER
+UNO R4 3.3V -> RC522 3.3V
+UNO R4 GND  -> RC522 GND
+
+SPI / CONTROL
+UNO D10 -> level shifter -> RC522 SDA / SS
+UNO D11 -> level shifter -> RC522 MOSI
+UNO D12 <- level shifter <- RC522 MISO
+UNO D13 -> level shifter -> RC522 SCK
+UNO D9  -> level shifter -> RC522 RST
+RC522 IRQ -> not connected
+
+OPTIONAL COMMON-CATHODE RGB LED
+D3 -> 220-330 ohm -> Red
+D5 -> 220-330 ohm -> Green
+D6 -> 220-330 ohm -> Blue
+Common cathode -> GND
+
+LED STATES
+Yellow = starting
+Blue   = ready
+Green  = card accepted
+Red    = RC522 not detected
