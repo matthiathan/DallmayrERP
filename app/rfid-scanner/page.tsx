@@ -1,18 +1,231 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import styles from './rfid-scanner.module.css';
 
+type ScanRecord = {
+  id: string;
+  scannedAt: string;
+  readerId: string;
+  source: 'USB' | 'Wi-Fi';
+  uid: string;
+  idDec: string;
+  reverseDec: string;
+  cardType: string;
+};
+
+type RemoteScan = {
+  sequence: number;
+  id: string;
+  scannedAt: string;
+  readerId: string;
+  uid: string;
+  idDec: string;
+  reverseDec: string;
+  cardType: string;
+};
+
+const STORAGE_KEY = 'dallmayr-rfid-hybrid-v6-scans';
+const SEQUENCE_KEY = 'dallmayr-rfid-hybrid-v6-sequence';
+const BUFFER_TIMEOUT_MS = 1800;
+
+function normalizeReverseDec(value: string) {
+  const digits = value.replace(/\D/g, '');
+  return digits ? digits.padStart(10, '0').slice(-10) : '';
+}
+
+function parseUsbLine(line: string): Omit<ScanRecord, 'id' | 'scannedAt'> | null {
+  const parts = line.trim().split('|');
+  if (parts.length !== 5 || parts[0] !== 'RFID') return null;
+
+  const reverseDec = normalizeReverseDec(parts[3]);
+  if (!reverseDec) return null;
+
+  return {
+    readerId: 'USB reader',
+    source: 'USB',
+    uid: parts[1].trim(),
+    idDec: parts[2].trim(),
+    reverseDec,
+    cardType: parts[4].trim(),
+  };
+}
+
+function csvCell(value: string) {
+  return `"${value.replace(/"/g, '""')}"`;
+}
+
+function downloadCsv(scans: ScanRecord[]) {
+  const header = ['Number', 'Scanned', 'Reader', 'Transport', 'UID', 'ID (dec)', 'Reverse DEC', 'Card type'];
+  const rows = scans.map((scan, index) => [
+    String(index + 1),
+    scan.scannedAt,
+    scan.readerId,
+    scan.source,
+    scan.uid,
+    scan.idDec,
+    `="${scan.reverseDec}"`,
+    scan.cardType,
+  ]);
+
+  const csv = [header, ...rows].map((row) => row.map(csvCell).join(',')).join('\r\n');
+  const blob = new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = `RFID-Scans-${new Date().toISOString().replace(/[:.]/g, '-')}.csv`;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
+}
+
 export default function RfidScannerPage() {
-  const [message, setMessage] = useState('The desktop bridge now handles the RFID reader automatically.');
+  const [scans, setScans] = useState<ScanRecord[]>([]);
+  const [message, setMessage] = useState('Ready for USB or Wi-Fi RFID scans.');
+  const [remoteOnline, setRemoteOnline] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  const bufferRef = useRef('');
+  const lastKeyAtRef = useRef(0);
+  const lastSequenceRef = useRef(0);
 
-  function openDesktopReader() {
-    setMessage('Opening Dallmayr RFID Reader…');
-    window.location.href = 'dallmayr-rfid://open';
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem(STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved) as ScanRecord[];
+        if (Array.isArray(parsed)) setScans(parsed);
+      }
+      const savedSequence = Number.parseInt(window.localStorage.getItem(SEQUENCE_KEY) ?? '0', 10);
+      if (Number.isFinite(savedSequence) && savedSequence > 0) lastSequenceRef.current = savedSequence;
+    } catch {
+      // Browser storage is optional; live scanning still works without it.
+    }
+    setLoaded(true);
+  }, []);
 
-    window.setTimeout(() => {
-      setMessage('If the reader did not open, install or start the Dallmayr RFID Reader desktop app, then try again.');
-    }, 1800);
+  useEffect(() => {
+    if (!loaded) return;
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(scans));
+      window.localStorage.setItem(SEQUENCE_KEY, String(lastSequenceRef.current));
+    } catch {
+      // Ignore storage failures.
+    }
+  }, [loaded, scans]);
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.ctrlKey || event.altKey || event.metaKey) return;
+
+      const now = Date.now();
+      if (now - lastKeyAtRef.current > BUFFER_TIMEOUT_MS) bufferRef.current = '';
+      lastKeyAtRef.current = now;
+
+      if (event.key === 'Enter') {
+        const parsed = parseUsbLine(bufferRef.current);
+        bufferRef.current = '';
+        if (!parsed) return;
+
+        event.preventDefault();
+        const record: ScanRecord = {
+          ...parsed,
+          id: typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `usb-${Date.now()}-${Math.random()}`,
+          scannedAt: new Date().toISOString(),
+        };
+        setScans((current) => [...current, record]);
+        setMessage(`USB scan received: ${record.reverseDec}`);
+        return;
+      }
+
+      if (event.key === 'Backspace') {
+        bufferRef.current = bufferRef.current.slice(0, -1);
+        return;
+      }
+
+      if (event.key.length === 1) {
+        bufferRef.current += event.key;
+        if (bufferRef.current.length > 180) bufferRef.current = bufferRef.current.slice(-180);
+      }
+    }
+
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function pollRemote() {
+      try {
+        const response = await fetch(`/api/rfid/scan?after=${lastSequenceRef.current}`, { cache: 'no-store' });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+        const payload = await response.json() as { scans?: RemoteScan[]; latestSequence?: number };
+        if (cancelled) return;
+        setRemoteOnline(true);
+
+        const incoming = Array.isArray(payload.scans) ? payload.scans : [];
+        if (incoming.length) {
+          const newest = Math.max(...incoming.map((scan) => scan.sequence));
+          lastSequenceRef.current = Math.max(lastSequenceRef.current, newest);
+
+          setScans((current) => {
+            const existing = new Set(current.map((scan) => scan.id));
+            const additions = incoming
+              .filter((scan) => !existing.has(scan.id))
+              .map<ScanRecord>((scan) => ({
+                id: scan.id,
+                scannedAt: scan.scannedAt,
+                readerId: scan.readerId,
+                source: 'Wi-Fi',
+                uid: scan.uid,
+                idDec: scan.idDec,
+                reverseDec: normalizeReverseDec(scan.reverseDec),
+                cardType: scan.cardType,
+              }));
+            return additions.length ? [...current, ...additions] : current;
+          });
+
+          const latest = incoming[incoming.length - 1];
+          setMessage(`Wi-Fi scan received from ${latest.readerId}: ${normalizeReverseDec(latest.reverseDec)}`);
+        } else if (typeof payload.latestSequence === 'number') {
+          lastSequenceRef.current = Math.max(lastSequenceRef.current, payload.latestSequence);
+        }
+      } catch {
+        if (!cancelled) setRemoteOnline(false);
+      }
+    }
+
+    void pollRemote();
+    const timer = window.setInterval(() => void pollRemote(), 900);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  const uniqueCards = useMemo(
+    () => new Set(scans.map((scan) => scan.reverseDec)).size,
+    [scans],
+  );
+  const latest = scans.length ? scans[scans.length - 1] : null;
+
+  function clearScans() {
+    if (!window.confirm('Clear the scan list stored in this browser?')) return;
+    setScans([]);
+    setMessage('Local scan list cleared. New USB and Wi-Fi scans will continue to appear.');
+  }
+
+  async function copyReverseDec(value: string) {
+    try {
+      await navigator.clipboard.writeText(value);
+      setMessage(`Copied ${value}`);
+    } catch {
+      setMessage('Clipboard access was not available.');
+    }
   }
 
   return (
@@ -21,56 +234,59 @@ export default function RfidScannerPage() {
         <header className={styles.header}>
           <div>
             <div className={styles.brand}>Dallmayr RFID Scanner</div>
-            <h1>RFID card reader</h1>
-            <p>USB scanning is now handled by the Dallmayr RFID Reader desktop bridge. Web Serial is no longer used.</p>
+            <h1>USB + Wi-Fi card scanning</h1>
+            <p>Use the same UNO R4 reader by USB at a computer or remotely over Wi-Fi.</p>
           </div>
           <div className={styles.actions}>
-            <button className={styles.primaryButton} onClick={openDesktopReader} type="button">
-              Open RFID Reader
+            <button className={styles.secondaryButton} disabled={!scans.length} onClick={() => downloadCsv(scans)} type="button">
+              Export for Excel
+            </button>
+            <button className={styles.dangerButton} disabled={!scans.length} onClick={clearScans} type="button">
+              Clear list
             </button>
           </div>
         </header>
 
         <div className={styles.statusBar} role="status" aria-live="polite">
-          <span className={styles.statusDot} />
+          <span className={remoteOnline ? styles.statusDot : styles.statusDotOffline} />
           <span>{message}</span>
         </div>
 
-        <section className={styles.stats} aria-label="RFID workflow">
+        <section className={styles.stats} aria-label="RFID summary">
           <article className={styles.statCard}>
-            <span>Connection</span>
-            <strong className={styles.readerState}>Automatic</strong>
+            <span>Total scans</span>
+            <strong>{scans.length}</strong>
           </article>
           <article className={styles.statCard}>
-            <span>USB access</span>
-            <strong className={styles.readerState}>Desktop bridge</strong>
+            <span>Unique cards</span>
+            <strong>{uniqueCards}</strong>
           </article>
           <article className={styles.statCard}>
-            <span>Serial speed</span>
-            <strong className={styles.mono}>115200</strong>
+            <span>Latest reverse DEC</span>
+            <strong className={styles.mono}>{latest?.reverseDec ?? '—'}</strong>
           </article>
           <article className={styles.statCard}>
-            <span>Operator action</span>
-            <strong className={styles.readerState}>Plug in & scan</strong>
+            <span>Remote relay</span>
+            <strong className={styles.readerState}>{remoteOnline ? 'Online' : 'Connecting'}</strong>
           </article>
         </section>
 
         <section className={styles.cardTools}>
           <article className={styles.toolPanel}>
-            <h2>Normal operation</h2>
-            <p>After the one-time desktop installation, connect the ESP32 reader by USB. The bridge finds the CP2102 automatically, verifies the Dallmayr firmware with PING, and opens the scanner when the reader is available.</p>
+            <h2>USB mode</h2>
+            <p>Plug the UNO R4 into a Windows PC. The firmware opens this page automatically. If Wi-Fi is not available, each card is delivered through USB HID.</p>
             <div className={styles.memoryValue}>
-              <span>Operator workflow</span>
-              <strong>Plug in reader → scan card</strong>
+              <span>Fallback path</span>
+              <strong>RC522 → UNO R4 → USB HID → browser</strong>
             </div>
           </article>
 
           <article className={styles.toolPanel}>
-            <h2>Firmware updates</h2>
-            <p>Before uploading new ESP32 firmware in Arduino IDE, enable Firmware update mode in the desktop bridge. That releases the COM port and pauses automatic reader discovery.</p>
+            <h2>Wi-Fi mode</h2>
+            <p>Power the reader anywhere with configured Wi-Fi. Scans are sent by HTTPS to this site and appear here without a USB connection to this computer.</p>
             <div className={styles.memoryValue}>
-              <span>Programming workflow</span>
-              <strong>Firmware update mode → upload → resume reader</strong>
+              <span>Remote path</span>
+              <strong>RC522 → UNO R4 WiFi → HTTPS → browser</strong>
             </div>
           </article>
         </section>
@@ -78,20 +294,59 @@ export default function RfidScannerPage() {
         <section className={styles.tableCard}>
           <div className={styles.tableHeading}>
             <div>
-              <h2>Latest RFID system</h2>
-              <p>The previous browser-based Connect reader flow has been retired.</p>
+              <h2>Scanned cards</h2>
+              <p>Reverse DEC is kept as exactly 10 digits, including leading zeroes.</p>
             </div>
-            <span className={styles.readyBadge}>Desktop Bridge</span>
+            <span className={styles.readyBadge}>USB + Wi-Fi</span>
           </div>
-          <div className={styles.emptyState}>
-            <strong>No browser serial permissions required</strong>
-            <span>The desktop app handles scanning, card memory read/write, scan history and CSV export locally.</span>
-            <button className={styles.primaryButton} onClick={openDesktopReader} type="button">Open Dallmayr RFID Reader</button>
-          </div>
+
+          {scans.length ? (
+            <div className={styles.tableWrap}>
+              <table>
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>Time</th>
+                    <th>Reader</th>
+                    <th>Transport</th>
+                    <th>UID</th>
+                    <th>ID (dec)</th>
+                    <th>Reverse DEC</th>
+                    <th>Card type</th>
+                    <th />
+                  </tr>
+                </thead>
+                <tbody>
+                  {[...scans].reverse().map((scan, reverseIndex) => (
+                    <tr key={scan.id}>
+                      <td>{scans.length - reverseIndex}</td>
+                      <td>{new Date(scan.scannedAt).toLocaleString()}</td>
+                      <td>{scan.readerId}</td>
+                      <td>{scan.source}</td>
+                      <td className={styles.mono}>{scan.uid}</td>
+                      <td className={styles.mono}>{scan.idDec}</td>
+                      <td className={`${styles.mono} ${styles.reverseDec}`}>{scan.reverseDec}</td>
+                      <td>{scan.cardType}</td>
+                      <td>
+                        <button className={styles.copyButton} onClick={() => copyReverseDec(scan.reverseDec)} type="button">
+                          Copy
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <div className={styles.emptyState}>
+              <strong>Ready for the first scan</strong>
+              <span>Use the connected USB reader or a remotely powered Wi-Fi reader.</span>
+            </div>
+          )}
         </section>
 
         <p className={styles.footerNote}>
-          The RFID page no longer attempts to claim COM ports directly from Microsoft Edge or Chrome.
+          Browser history is retained locally. The Render relay keeps a short live buffer so remotely scanned cards can reach open scanner pages.
         </p>
       </section>
     </main>
