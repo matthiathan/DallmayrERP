@@ -28,6 +28,7 @@ type RemoteScan = {
 const STORAGE_KEY = 'dallmayr-rfid-hybrid-v6-scans';
 const SEQUENCE_KEY = 'dallmayr-rfid-hybrid-v6-sequence';
 const BUFFER_TIMEOUT_MS = 1800;
+const DUPLICATE_WINDOW_MS = 2500;
 
 function normalizeReverseDec(value: string) {
   const digits = value.replace(/\D/g, '');
@@ -35,8 +36,25 @@ function normalizeReverseDec(value: string) {
 }
 
 function parseUsbLine(line: string): Omit<ScanRecord, 'id' | 'scannedAt'> | null {
-  const parts = line.trim().split('|');
-  if (parts.length !== 5 || parts[0] !== 'RFID') return null;
+  const clean = line.trim();
+  if (!clean) return null;
+
+  if (/^\d{1,10}$/.test(clean)) {
+    return {
+      readerId: 'USB reader',
+      source: 'USB',
+      uid: '',
+      idDec: '',
+      reverseDec: normalizeReverseDec(clean),
+      cardType: 'RFID card',
+    };
+  }
+
+  const delimiter = clean.includes('|') ? '|' : clean.includes(',') ? ',' : '';
+  if (!delimiter) return null;
+
+  const parts = clean.split(delimiter);
+  if (parts.length < 5 || parts[0].trim().toUpperCase() !== 'RFID') return null;
 
   const reverseDec = normalizeReverseDec(parts[3]);
   if (!reverseDec) return null;
@@ -47,8 +65,28 @@ function parseUsbLine(line: string): Omit<ScanRecord, 'id' | 'scannedAt'> | null
     uid: parts[1].trim(),
     idDec: parts[2].trim(),
     reverseDec,
-    cardType: parts[4].trim(),
+    cardType: parts.slice(4).join(delimiter).trim() || 'RFID card',
   };
+}
+
+function isDuplicate(current: ScanRecord[], candidate: ScanRecord) {
+  const candidateTime = Date.parse(candidate.scannedAt);
+  return current.some((scan) => {
+    if (scan.id === candidate.id) return true;
+    if (scan.reverseDec !== candidate.reverseDec) return false;
+
+    const uidMatches = !scan.uid || !candidate.uid || scan.uid === candidate.uid;
+    if (!uidMatches) return false;
+
+    const existingTime = Date.parse(scan.scannedAt);
+    return Number.isFinite(candidateTime)
+      && Number.isFinite(existingTime)
+      && Math.abs(candidateTime - existingTime) <= DUPLICATE_WINDOW_MS;
+  });
+}
+
+function addIfNew(current: ScanRecord[], candidate: ScanRecord) {
+  return isDuplicate(current, candidate) ? current : [...current, candidate];
 }
 
 function csvCell(value: string) {
@@ -123,9 +161,14 @@ export default function RfidScannerPage() {
       lastKeyAtRef.current = now;
 
       if (event.key === 'Enter') {
-        const parsed = parseUsbLine(bufferRef.current);
+        const rawLine = bufferRef.current;
         bufferRef.current = '';
-        if (!parsed) return;
+        const parsed = parseUsbLine(rawLine);
+
+        if (!parsed) {
+          if (rawLine.trim()) setMessage('USB keyboard input detected, but the RFID record format was not recognised.');
+          return;
+        }
 
         event.preventDefault();
         const record: ScanRecord = {
@@ -135,7 +178,8 @@ export default function RfidScannerPage() {
             : `usb-${Date.now()}-${Math.random()}`,
           scannedAt: new Date().toISOString(),
         };
-        setScans((current) => [...current, record]);
+
+        setScans((current) => addIfNew(current, record));
         setMessage(`USB scan received: ${record.reverseDec}`);
         return;
       }
@@ -167,16 +211,19 @@ export default function RfidScannerPage() {
         if (cancelled) return;
         setRemoteOnline(true);
 
+        if (typeof payload.latestSequence === 'number' && payload.latestSequence < lastSequenceRef.current) {
+          lastSequenceRef.current = 0;
+        }
+
         const incoming = Array.isArray(payload.scans) ? payload.scans : [];
         if (incoming.length) {
           const newest = Math.max(...incoming.map((scan) => scan.sequence));
           lastSequenceRef.current = Math.max(lastSequenceRef.current, newest);
 
           setScans((current) => {
-            const existing = new Set(current.map((scan) => scan.id));
-            const additions = incoming
-              .filter((scan) => !existing.has(scan.id))
-              .map<ScanRecord>((scan) => ({
+            let next = current;
+            for (const scan of incoming) {
+              const candidate: ScanRecord = {
                 id: scan.id,
                 scannedAt: scan.scannedAt,
                 readerId: scan.readerId,
@@ -185,8 +232,10 @@ export default function RfidScannerPage() {
                 idDec: scan.idDec,
                 reverseDec: normalizeReverseDec(scan.reverseDec),
                 cardType: scan.cardType,
-              }));
-            return additions.length ? [...current, ...additions] : current;
+              };
+              next = addIfNew(next, candidate);
+            }
+            return next;
           });
 
           const latest = incoming[incoming.length - 1];
@@ -274,9 +323,9 @@ export default function RfidScannerPage() {
         <section className={styles.cardTools}>
           <article className={styles.toolPanel}>
             <h2>USB mode</h2>
-            <p>Plug the UNO R4 into a Windows PC. The firmware opens this page automatically. If Wi-Fi is not available, each card is delivered through USB HID.</p>
+            <p>Plug the UNO R4 into a Windows PC. The firmware opens this page automatically. If Wi-Fi is unavailable, the scan is delivered through USB HID.</p>
             <div className={styles.memoryValue}>
-              <span>Fallback path</span>
+              <span>USB path</span>
               <strong>RC522 → UNO R4 → USB HID → browser</strong>
             </div>
           </article>
@@ -323,8 +372,8 @@ export default function RfidScannerPage() {
                       <td>{new Date(scan.scannedAt).toLocaleString()}</td>
                       <td>{scan.readerId}</td>
                       <td>{scan.source}</td>
-                      <td className={styles.mono}>{scan.uid}</td>
-                      <td className={styles.mono}>{scan.idDec}</td>
+                      <td className={styles.mono}>{scan.uid || '—'}</td>
+                      <td className={styles.mono}>{scan.idDec || '—'}</td>
                       <td className={`${styles.mono} ${styles.reverseDec}`}>{scan.reverseDec}</td>
                       <td>{scan.cardType}</td>
                       <td>
